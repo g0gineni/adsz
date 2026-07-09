@@ -1,0 +1,380 @@
+//@version=6
+indicator(title="Adaptive Demand & Supply Zones", shorttitle="ADSZ", overlay=true, max_lines_count=500, max_labels_count=100)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// Adaptive Demand & Supply Zones (ADSZ)
+//
+// ATR-based volatility zones that work universally on any asset and timeframe.
+// Plots demand/supply zones across 3 timeframes (4H, Daily, Weekly)
+// using statistical volatility derived from Average True Range. Zones auto-adapt — wider during high volatility, tighter during
+// calm periods.
+//
+// How it works:
+//   • Effective Volatility = ATR Slope × Annualized ATR%
+//   • Zone spread (σ) simplifies to: σ = Slope × ATR
+//   • Strong zones at ±1σ from open, Weak zones at ±σ/2.83 (or σ/2.77)
+//   • 2-layer display system — pick any 2 timeframes for confluence
+//   • Independent POC toggles for each layer + standalone Weekly POC
+//   • Zone entry alerts for 4H, Daily, and Weekly timeframes
+//
+// Works on: Stocks, Indices, Crypto, Commodities, Forex
+
+// ══════════════════════════════════════════════════════════════════════════════
+
+// ── INPUTS ───────────────────────────────────────────────────────────────────
+
+// Daily parameters
+int d_atr_period = input.int(20, title="Daily ATR Period", minval=5, maxval=50,
+     tooltip="ATR lookback on daily bars. Default 20 (≈1 trading month).")
+float d_slope = input.float(0.69, title="Daily ATR Slope", step=0.01,
+     tooltip="Multiplier for daily annualized ATR%. Higher = wider zones.")
+float d_intercept = input.float(0.0, title="Daily Intercept", step=0.01,
+     tooltip="Additive offset for daily Effective Volatility. Keep at 0 for best stability across all volatility regimes.")
+
+// Weekly parameters
+int w_atr_period = input.int(5, title="Weekly ATR Period", minval=2, maxval=20,
+     tooltip="ATR lookback on weekly bars. Default 5 (≈1 trading month).")
+float w_slope = input.float(0.68, title="Weekly ATR Slope", step=0.01,
+     tooltip="Multiplier for weekly annualized ATR%. Higher = wider zones.")
+float w_intercept = input.float(0.0, title="Weekly Intercept", step=0.01,
+     tooltip="Additive offset for weekly Effective Volatility. Keep at 0 for best stability across all volatility regimes.")
+
+// 4H parameters
+int h4_atr_period = input.int(20, title="4H ATR Period", minval=5, maxval=50,
+     tooltip="ATR lookback on 4-hour bars. Default 20.")
+float h4_slope = input.float(0.92, title="4H ATR Slope", step=0.01,
+     tooltip="Multiplier for 4H annualized ATR%. Default 0.92 (sigma ≈ 0.92 × ATR).")
+
+// Display — two selectable zone layers for confluence analysis
+string layer1_tf = input.string("Daily",   title="Zone Layer 1", options=["None", "4H", "Daily", "Weekly"],
+     tooltip="Primary zone timeframe. Set to None to hide.")
+string layer2_tf = input.string("None",  title="Zone Layer 2", options=["None", "4H", "Daily", "Weekly"],
+     tooltip="Secondary zone timeframe for confluence. Set to None to hide.")
+bool show_l1_zones = input.bool(true, title="Show Layer 1 Zones")
+bool show_l2_zones = input.bool(true, title="Show Layer 2 Zones")
+bool show_l1_poc  = input.bool(true,  title="Show Layer 1 POC")
+bool show_l2_poc  = input.bool(true,  title="Show Layer 2 POC")
+bool show_wpoc    = input.bool(true,  title="Show Weekly POC")
+bool show_labels  = input.bool(true,  title="Show Zone Labels")
+
+// Institutional buy/sell candle settings
+bool show_inst_candles      = input.bool(true,  title="Show Institutional Buy/Sell Candles", group="Institutional Candles")
+bool inst_zone_filter       = input.bool(true,  title="Filter Institutional Candles Near Demand/Supply Zones", group="Institutional Candles",
+     tooltip="When enabled, buy candles are shown only when touching 4H/Daily/Weekly demand zones and sell candles only when touching supply zones.")
+bool inst_use_volume_filter = input.bool(true,  title="Use Volume Filter", group="Institutional Candles",
+     tooltip="Disable this for symbols where volume is not reliable/available.")
+int inst_vol_len            = input.int(20, title="Institutional Volume MA Length", minval=5, maxval=100, group="Institutional Candles")
+float inst_vol_mult         = input.float(1.5, title="Institutional Volume Multiplier", minval=0.5, maxval=5.0, step=0.1, group="Institutional Candles")
+int inst_atr_period         = input.int(14, title="Institutional ATR Period", minval=5, maxval=50, group="Institutional Candles")
+float inst_atr_mult         = input.float(1.0, title="Institutional Range ATR Multiplier", minval=0.2, maxval=5.0, step=0.1, group="Institutional Candles")
+float inst_min_body_pct     = input.float(60.0, title="Minimum Body %", minval=20.0, maxval=95.0, step=5.0, group="Institutional Candles")
+float inst_close_extreme_pct = input.float(70.0, title="Close Strength %", minval=50.0, maxval=95.0, step=5.0, group="Institutional Candles",
+     tooltip="Buy candles must close in the upper part of the candle; sell candles must close in the lower part.")
+bool show_inst_barcolor     = input.bool(true, title="Color Institutional Candles", group="Institutional Candles")
+bool show_inst_markers      = input.bool(true, title="Show IB/IS Markers", group="Institutional Candles")
+
+// ── CONSTANTS ────────────────────────────────────────────────────────────────
+
+float phi     = 1.618034
+float sqrt2   = math.sqrt(2)
+float sqrt252 = math.sqrt(252)
+
+// ── HELPER FUNCTIONS ─────────────────────────────────────────────────────────
+// Map a layer's timeframe selection to the correct zone value
+f_z(string tf, float v4h, float vd, float vw) =>
+    tf == "None" ? na : tf == "4H" ? v4h : tf == "Daily" ? vd : vw
+
+// Returns true when current candle range overlaps a zone
+f_touch_zone(float zLow, float zHigh) =>
+    not na(zLow) and not na(zHigh) and low <= zHigh and high >= zLow
+
+// f_c removed — inline ternaries used instead to avoid series-type promotion from function returns
+// (PineScript functions promote return types to series, which doubles plot counts for colors)
+
+// ── DAILY ZONES ──────────────────────────────────────────────────────────────
+
+[day_open, day_atr, day_close_prev, day_high_prev, day_low_prev] = request.security(syminfo.tickerid, "D", [open, ta.atr(d_atr_period)[1], close[1], high[1], low[1]], lookahead=barmerge.lookahead_on)
+
+// Effective Volatility from annualized ATR%
+float atr_ann_pct = day_atr / day_close_prev * sqrt252 * 100
+// float atr_ann_pct = day_atr / day_open * sqrt252 * 100          // ← Gap fix: uncomment this, comment line above
+float effvol      = d_slope * atr_ann_pct + d_intercept
+
+// Zone geometry
+float P          = math.round(day_open)
+float sigma      = P * effvol / (100.0 * sqrt252)
+float dist_strong = sigma
+float dist_weak   = sigma / (2.0 * sqrt2)
+float ws          = math.round(sigma / 4.0)
+float ww          = math.round(sigma / (4.0 * phi))
+
+// Daily zone boundaries
+float sd_low   = math.round(P - dist_strong - ws / 2)
+float sd_high  = math.round(P - dist_strong + ws / 2)
+float wd_low   = math.round(P - dist_weak   - ww / 2)
+float wd_high  = math.round(P - dist_weak   + ww / 2)
+float wsp_low  = math.round(P + dist_weak   - ww / 2)
+float wsp_high = math.round(P + dist_weak   + ww / 2)
+float ss_low   = math.round(P + dist_strong - ws / 2)
+float ss_high  = math.round(P + dist_strong + ws / 2)
+
+// Daily POC = CPR Central Pivot of previous day
+float dpoc = math.round((day_high_prev + day_low_prev + day_close_prev) / 3)
+
+// ── WEEKLY ZONES ─────────────────────────────────────────────────────────────
+
+[week_open, w_atr_weekly, w_close_prev] = request.security(syminfo.tickerid, "W", [open, ta.atr(w_atr_period)[1], close[1]], lookahead=barmerge.lookahead_on)
+
+// Weekly Effective Volatility
+float w_atr_ann_pct = w_atr_weekly / w_close_prev * math.sqrt(52) * 100
+// float w_atr_ann_pct = w_atr_weekly / week_open * math.sqrt(52) * 100  // ← Gap fix: uncomment this, comment line above
+
+var float effvol_w = na
+bool new_week = ta.change(time("W")) != 0
+if new_week
+    effvol_w := w_slope * w_atr_ann_pct + w_intercept
+if na(effvol_w)
+    effvol_w := w_slope * w_atr_ann_pct + w_intercept
+
+float P_w          = math.round(week_open)
+float sigma_w      = P_w * effvol_w / (100.0 * math.sqrt(252.0 / 5.0))
+float dist_strong_w = sigma_w
+float dist_weak_w   = sigma_w / (2.0 * sqrt2)
+float ws_w          = math.round(sigma_w / 4.0)
+float ww_w          = math.round(sigma_w / (4.0 * phi))
+
+// Weekly zone boundaries
+float wsd_low  = math.round(P_w - dist_strong_w - ws_w / 2)
+float wsd_high = math.round(P_w - dist_strong_w + ws_w / 2)
+float wwd_low  = math.round(P_w - dist_weak_w   - ww_w / 2)
+float wwd_high = math.round(P_w - dist_weak_w   + ww_w / 2)
+float wws_low  = math.round(P_w + dist_weak_w   - ww_w / 2)
+float wws_high = math.round(P_w + dist_weak_w   + ww_w / 2)
+float wss_low  = math.round(P_w + dist_strong_w - ws_w / 2)
+float wss_high = math.round(P_w + dist_strong_w + ws_w / 2)
+float wpoc     = P_w + 8
+
+// ── 4H ZONES ─────────────────────────────────────────────────────────────────
+
+[h4_open, h4_atr, h4_close_prev, h4_high_prev, h4_low_prev, h4_high_prev2, h4_low_prev2, h4_close_prev2] = request.security(syminfo.tickerid, "240", [open, ta.atr(h4_atr_period)[1], close[1], high[1], low[1], high[2], low[2], close[2]], lookahead=barmerge.lookahead_on)
+
+// 4H Effective Volatility (normalize by h4_open to handle overnight gaps)
+float h4_atr_ann_pct = h4_atr / h4_open * math.sqrt(504) * 100
+// float h4_atr_ann_pct = h4_atr / h4_close_prev * math.sqrt(504) * 100  // ← No gap fix: uncomment this, comment line above
+
+var float effvol_4h = na
+bool new_4h = ta.change(time("240")) != 0
+if new_4h
+    effvol_4h := h4_slope * h4_atr_ann_pct
+if na(effvol_4h)
+    effvol_4h := h4_slope * h4_atr_ann_pct
+
+float P_4h          = math.round(h4_open)
+float sigma_4h      = P_4h * effvol_4h / (100.0 * math.sqrt(504.0))
+float dist_strong_4h = sigma_4h
+float dist_weak_4h   = sigma_4h / 2.77
+float ws_4h          = math.round(sigma_4h / 4.35)
+float ww_4h          = math.round(sigma_4h / 5.1)
+
+// 4H zone boundaries
+float h4sd_low  = math.round(P_4h - dist_strong_4h - ws_4h / 2)
+float h4sd_high = math.round(P_4h - dist_strong_4h + ws_4h / 2)
+float h4wd_low  = math.round(P_4h - dist_weak_4h   - ww_4h / 2)
+float h4wd_high = math.round(P_4h - dist_weak_4h   + ww_4h / 2)
+float h4ws_low  = math.round(P_4h + dist_weak_4h   - ww_4h / 2)
+float h4ws_high = math.round(P_4h + dist_weak_4h   + ww_4h / 2)
+float h4ss_low  = math.round(P_4h + dist_strong_4h - ws_4h / 2)
+float h4ss_high = math.round(P_4h + dist_strong_4h + ws_4h / 2)
+
+// 4H POC: first session averages last 2 pivots (overnight smoothing),
+// second session uses simple prev 4H pivot
+float h4_pivot1 = (h4_high_prev + h4_low_prev + h4_close_prev) / 3
+float h4_pivot2 = (h4_high_prev2 + h4_low_prev2 + h4_close_prev2) / 3
+
+var bool in_first_4h_session = true
+if ta.change(time("D")) != 0
+    in_first_4h_session := true
+else if new_4h
+    in_first_4h_session := false
+
+float h4poc = in_first_4h_session ? math.round((h4_pivot1 + h4_pivot2) / 2) : math.round(h4_pivot1)
+
+// ── INSTITUTIONAL BUY/SELL CANDLES ───────────────────────────────────────────
+// Institutional Buy Candle = bullish wide-range candle with strong body,
+// strong close, and high volume. With zone filter enabled, it must touch a
+// 4H/Daily/Weekly demand zone.
+// Institutional Sell Candle = bearish equivalent near supply zones.
+
+bool inst_buy_zone_touch =
+     f_touch_zone(h4sd_low, h4sd_high) or f_touch_zone(h4wd_low, h4wd_high) or
+     f_touch_zone(sd_low, sd_high) or f_touch_zone(wd_low, wd_high) or
+     f_touch_zone(wsd_low, wsd_high) or f_touch_zone(wwd_low, wwd_high)
+
+bool inst_sell_zone_touch =
+     f_touch_zone(h4ws_low, h4ws_high) or f_touch_zone(h4ss_low, h4ss_high) or
+     f_touch_zone(wsp_low, wsp_high) or f_touch_zone(ss_low, ss_high) or
+     f_touch_zone(wws_low, wws_high) or f_touch_zone(wss_low, wss_high)
+
+float inst_range = high - low
+float inst_body = math.abs(close - open)
+float inst_body_pct = inst_range > 0 ? inst_body / inst_range * 100.0 : 0.0
+float inst_atr = ta.atr(inst_atr_period)
+float inst_avg_volume = ta.sma(volume, inst_vol_len)
+
+bool inst_volume_available = not na(volume) and not na(inst_avg_volume) and inst_avg_volume > 0
+bool inst_volume_ok = not inst_use_volume_filter or (inst_volume_available and volume >= inst_avg_volume * inst_vol_mult)
+bool inst_range_ok = not na(inst_atr) and inst_range >= inst_atr * inst_atr_mult
+bool inst_body_ok = inst_body_pct >= inst_min_body_pct
+bool inst_buy_close_ok = inst_range > 0 and close >= low + inst_range * (inst_close_extreme_pct / 100.0)
+bool inst_sell_close_ok = inst_range > 0 and close <= high - inst_range * (inst_close_extreme_pct / 100.0)
+
+bool raw_inst_buy_candle = close > open and inst_body_ok and inst_range_ok and inst_volume_ok and inst_buy_close_ok
+bool raw_inst_sell_candle = close < open and inst_body_ok and inst_range_ok and inst_volume_ok and inst_sell_close_ok
+
+bool inst_buy_candle = show_inst_candles and raw_inst_buy_candle and (not inst_zone_filter or inst_buy_zone_touch)
+bool inst_sell_candle = show_inst_candles and raw_inst_sell_candle and (not inst_zone_filter or inst_sell_zone_touch)
+
+// ── ZONE DISPLAY (2 Layers) ─────────────────────────────────────────────────
+// Each layer maps its dropdown selection to the pre-computed zone boundaries.
+// Colors use const literals directly in plot() to avoid series-type promotion
+// (any conditional color — even on input.string — counts as series in PineScript).
+// Layer 1: Green/Lime demand / Orange/Red supply / DodgerBlue POC
+// Layer 2: Teal demand / Maroon supply / Tomato POC
+
+// Layer 1 — zone boundaries (hidden when show_l1_zones is off)
+float l1_sd_l = show_l1_zones ? f_z(layer1_tf, h4sd_low,  sd_low,  wsd_low) : na
+float l1_sd_h = show_l1_zones ? f_z(layer1_tf, h4sd_high, sd_high, wsd_high) : na
+float l1_wd_l = show_l1_zones ? f_z(layer1_tf, h4wd_low,  wd_low,  wwd_low) : na
+float l1_wd_h = show_l1_zones ? f_z(layer1_tf, h4wd_high, wd_high, wwd_high) : na
+float l1_ws_l = show_l1_zones ? f_z(layer1_tf, h4ws_low,  wsp_low, wws_low) : na
+float l1_ws_h = show_l1_zones ? f_z(layer1_tf, h4ws_high, wsp_high,wws_high) : na
+float l1_ss_l = show_l1_zones ? f_z(layer1_tf, h4ss_low,  ss_low,  wss_low) : na
+float l1_ss_h = show_l1_zones ? f_z(layer1_tf, h4ss_high, ss_high, wss_high) : na
+// Break POC diagonal transitions by inserting na at period boundaries
+bool _new_day = ta.change(time("D")) != 0
+float h4poc_c  = new_4h ? na : h4poc
+float dpoc_c   = _new_day ? na : dpoc
+float wpoc_c   = new_week ? na : wpoc
+float l1_poc  = show_l1_poc ? f_z(layer1_tf, h4poc_c, dpoc_c, wpoc_c) : na
+
+// Plot Layer 1 (const colors: green/lime demand, orange/red supply, dodgerblue POC)
+l1a = plot(l1_sd_l, title="L1 SD Lo", color=color.new(color.green,30), linewidth=1, style=plot.style_linebr)
+l1b = plot(l1_sd_h, title="L1 SD Hi", color=color.new(color.green,30), linewidth=1, style=plot.style_linebr)
+fill(l1a, l1b, color=color.new(color.green,75), title="L1 Strong Demand")
+l1c = plot(l1_wd_l, title="L1 WD Lo", color=color.new(color.lime,45), linewidth=1, style=plot.style_linebr)
+l1d = plot(l1_wd_h, title="L1 WD Hi", color=color.new(color.lime,45), linewidth=1, style=plot.style_linebr)
+fill(l1c, l1d, color=color.new(color.lime,82), title="L1 Weak Demand")
+l1e = plot(l1_ws_l, title="L1 WS Lo", color=color.new(color.orange,45), linewidth=1, style=plot.style_linebr)
+l1f = plot(l1_ws_h, title="L1 WS Hi", color=color.new(color.orange,45), linewidth=1, style=plot.style_linebr)
+fill(l1e, l1f, color=color.new(color.orange,82), title="L1 Weak Supply")
+l1g = plot(l1_ss_l, title="L1 SS Lo", color=color.new(color.red,30), linewidth=1, style=plot.style_linebr)
+l1h = plot(l1_ss_h, title="L1 SS Hi", color=color.new(color.red,30), linewidth=1, style=plot.style_linebr)
+fill(l1g, l1h, color=color.new(color.red,75), title="L1 Strong Supply")
+plot(l1_poc, title="L1 POC", color=color.new(#1E90FF,0), linewidth=3, style=plot.style_linebr)
+
+// Layer 2 — zone boundaries (hidden when show_l2_zones is off)
+float l2_sd_l = show_l2_zones ? f_z(layer2_tf, h4sd_low,  sd_low,  wsd_low) : na
+float l2_sd_h = show_l2_zones ? f_z(layer2_tf, h4sd_high, sd_high, wsd_high) : na
+float l2_wd_l = show_l2_zones ? f_z(layer2_tf, h4wd_low,  wd_low,  wwd_low) : na
+float l2_wd_h = show_l2_zones ? f_z(layer2_tf, h4wd_high, wd_high, wwd_high) : na
+float l2_ws_l = show_l2_zones ? f_z(layer2_tf, h4ws_low,  wsp_low, wws_low) : na
+float l2_ws_h = show_l2_zones ? f_z(layer2_tf, h4ws_high, wsp_high,wws_high) : na
+float l2_ss_l = show_l2_zones ? f_z(layer2_tf, h4ss_low,  ss_low,  wss_low) : na
+float l2_ss_h = show_l2_zones ? f_z(layer2_tf, h4ss_high, ss_high, wss_high) : na
+float l2_poc  = show_l2_poc ? f_z(layer2_tf, h4poc_c, dpoc_c, wpoc_c) : na
+
+// Plot Layer 2 (const colors: purple/orchid demand, fuchsia/hotpink supply, tomato POC)
+l2a = plot(l2_sd_l, title="L2 SD Lo", color=color.new(color.purple,30), linewidth=1, style=plot.style_linebr)
+l2b = plot(l2_sd_h, title="L2 SD Hi", color=color.new(color.purple,30), linewidth=1, style=plot.style_linebr)
+fill(l2a, l2b, color=color.new(color.purple,75), title="L2 Strong Demand")
+l2c = plot(l2_wd_l, title="L2 WD Lo", color=color.new(#DA70D6,55), linewidth=1, style=plot.style_linebr)
+l2d = plot(l2_wd_h, title="L2 WD Hi", color=color.new(#DA70D6,55), linewidth=1, style=plot.style_linebr)
+fill(l2c, l2d, color=color.new(#DA70D6,82), title="L2 Weak Demand")
+l2e = plot(l2_ws_l, title="L2 WS Lo", color=color.new(#FF69B4,55), linewidth=1, style=plot.style_linebr)
+l2f = plot(l2_ws_h, title="L2 WS Hi", color=color.new(#FF69B4,55), linewidth=1, style=plot.style_linebr)
+fill(l2e, l2f, color=color.new(#FF69B4,82), title="L2 Weak Supply")
+l2g = plot(l2_ss_l, title="L2 SS Lo", color=color.new(color.fuchsia,30), linewidth=1, style=plot.style_linebr)
+l2h = plot(l2_ss_h, title="L2 SS Hi", color=color.new(color.fuchsia,30), linewidth=1, style=plot.style_linebr)
+fill(l2g, l2h, color=color.new(color.fuchsia,75), title="L2 Strong Supply")
+plot(l2_poc, title="L2 POC", color=color.new(#FF6347,0), linewidth=3, style=plot.style_linebr)
+
+// Standalone Weekly POC (independent of layer selection)
+plot(show_wpoc ? wpoc_c : na, title="Weekly POC", color=color.new(#DAA520,0), linewidth=3, style=plot.style_linebr)
+
+// Institutional buy/sell candle visual markers
+barcolor(show_inst_barcolor and inst_buy_candle ? color.new(color.green, 0) :
+         show_inst_barcolor and inst_sell_candle ? color.new(color.red, 0) : na,
+         title="Institutional Candle Color")
+plotshape(show_inst_markers and inst_buy_candle, title="Institutional Buy Candle", style=shape.labelup,
+          location=location.belowbar, color=color.new(color.green, 0), text="IB", textcolor=color.white, size=size.tiny)
+plotshape(show_inst_markers and inst_sell_candle, title="Institutional Sell Candle", style=shape.labeldown,
+          location=location.abovebar, color=color.new(color.red, 0), text="IS", textcolor=color.white, size=size.tiny)
+
+// ── LABELS ───────────────────────────────────────────────────────────────────
+bool new_day = ta.change(time("D")) != 0
+if show_labels and new_day
+    label.new(bar_index, ss_high + 20,
+              "SD:" + str.tostring(sd_low) + "-" + str.tostring(sd_high) +
+              " | SS:" + str.tostring(ss_low) + "-" + str.tostring(ss_high),
+              style=label.style_none, textcolor=color.gray, size=size.tiny)
+
+
+// ── ZONE ENTRY ALERTS ────────────────────────────────────────────────────────
+// Fires when price first enters a zone (low dips into demand / high reaches supply).
+// Users set alerts via: Right-click indicator → Add Alert → pick condition.
+
+// Daily zone entries
+bool enter_sd = low <= sd_high and low[1] > sd_high[1]
+bool enter_wd = low <= wd_high and low[1] > wd_high[1]
+bool enter_ws = high >= wsp_low and high[1] < wsp_low[1]
+bool enter_ss = high >= ss_low and high[1] < ss_low[1]
+
+// Weekly zone entries
+bool enter_wsd = low <= wsd_high and low[1] > wsd_high[1]
+bool enter_wwd = low <= wwd_high and low[1] > wwd_high[1]
+bool enter_wws = high >= wws_low and high[1] < wws_low[1]
+bool enter_wss = high >= wss_low and high[1] < wss_low[1]
+
+// 4H zone entries
+bool enter_h4sd = low <= h4sd_high and low[1] > h4sd_high[1]
+bool enter_h4wd = low <= h4wd_high and low[1] > h4wd_high[1]
+bool enter_h4ws = high >= h4ws_low and high[1] < h4ws_low[1]
+bool enter_h4ss = high >= h4ss_low and high[1] < h4ss_low[1]
+
+// Composite alerts
+bool enter_any_demand = enter_sd or enter_wd or enter_wsd or enter_wwd or enter_h4sd or enter_h4wd
+bool enter_any_supply = enter_ss or enter_ws or enter_wss or enter_wws or enter_h4ss or enter_h4ws
+bool enter_daily_strong  = enter_sd or enter_ss
+bool enter_weekly_strong = enter_wsd or enter_wss
+bool enter_4h_strong = enter_h4sd or enter_h4ss
+bool enter_any_strong = enter_sd or enter_ss or enter_wsd or enter_wss or enter_h4sd or enter_h4ss
+bool enter_any_zone = enter_any_demand or enter_any_supply
+
+alertcondition(enter_sd,  title="Daily Strong Demand Entry",  message="Price entered Daily Strong Demand zone ({{ticker}})")
+alertcondition(enter_wd,  title="Daily Weak Demand Entry",    message="Price entered Daily Weak Demand zone ({{ticker}})")
+alertcondition(enter_ws,  title="Daily Weak Supply Entry",    message="Price entered Daily Weak Supply zone ({{ticker}})")
+alertcondition(enter_ss,  title="Daily Strong Supply Entry",  message="Price entered Daily Strong Supply zone ({{ticker}})")
+
+alertcondition(enter_wsd, title="Weekly Strong Demand Entry", message="Price entered Weekly Strong Demand zone ({{ticker}})")
+alertcondition(enter_wwd, title="Weekly Weak Demand Entry",   message="Price entered Weekly Weak Demand zone ({{ticker}})")
+alertcondition(enter_wws, title="Weekly Weak Supply Entry",   message="Price entered Weekly Weak Supply zone ({{ticker}})")
+alertcondition(enter_wss, title="Weekly Strong Supply Entry", message="Price entered Weekly Strong Supply zone ({{ticker}})")
+
+
+alertcondition(enter_h4sd, title="4H Strong Demand Entry", message="Price entered 4H Strong Demand zone ({{ticker}})")
+alertcondition(enter_h4wd, title="4H Weak Demand Entry",   message="Price entered 4H Weak Demand zone ({{ticker}})")
+alertcondition(enter_h4ws, title="4H Weak Supply Entry",   message="Price entered 4H Weak Supply zone ({{ticker}})")
+alertcondition(enter_h4ss, title="4H Strong Supply Entry", message="Price entered 4H Strong Supply zone ({{ticker}})")
+
+
+
+alertcondition(enter_any_demand, title="⚡ Any Demand Zone Entry", message="Price entered a demand zone ({{ticker}})")
+alertcondition(enter_any_supply, title="⚡ Any Supply Zone Entry", message="Price entered a supply zone ({{ticker}})")
+alertcondition(enter_daily_strong,  title="⚡ Daily Strong Zone Entry",   message="Price entered Daily Strong Demand or Supply ({{ticker}})")
+alertcondition(enter_weekly_strong, title="⚡ Weekly Strong Zone Entry",  message="Price entered Weekly Strong Demand or Supply ({{ticker}})")
+alertcondition(enter_4h_strong, title="⚡ 4H Strong Zone Entry", message="Price entered 4H Strong Demand or Supply ({{ticker}})")
+alertcondition(enter_any_strong, title="⚡ Any Strong Zone Entry", message="Price entered a strong zone — any timeframe ({{ticker}})")
+alertcondition(enter_any_zone,   title="⚡ Any Zone Entry",        message="Price entered a zone — any timeframe ({{ticker}})")
+
+alertcondition(inst_buy_candle,  title="Institutional Buy Candle",  message="Institutional Buy Candle detected near demand zone ({{ticker}})")
+alertcondition(inst_sell_candle, title="Institutional Sell Candle", message="Institutional Sell Candle detected near supply zone ({{ticker}})")
